@@ -33,7 +33,7 @@ public class ColorButton extends AbstractButton {
     }
 
     @Override
-    protected void extractContents(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    protected void extractContents(GuiGraphicsExtractor graphics) {
         int inset = 3;
         int x = getX() + inset;
         int y = getY() + inset;

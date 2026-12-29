@@ -9,6 +9,7 @@
     "client.FogRendererMixin",
     "client.LevelExtractorMixin",
     "client.LightmapRenderStateExtractorMixin",
+    "client.SkyRendererMixin",
     "client.WeatherEffectRendererMixin"
   ],
   "injectors": {

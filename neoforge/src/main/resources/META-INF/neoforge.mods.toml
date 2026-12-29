@@ -16,18 +16,16 @@ iconFile = "logo.png"
 [[dependencies.sky_aesthetics]]
 modId = "neoforge"
 type = "required"
-versionRange = "[26.3,)"
+versionRange = "[26.4,)"
 ordering = "NONE"
 side = "BOTH"
 
 [[dependencies.sky_aesthetics]]
 modId = "minecraft"
 type = "required"
-versionRange = "[26.3,)"
+versionRange = "[26.4,)"
 ordering = "NONE"
 side = "BOTH"
 
 [[mixins]]
 config = "sky_aesthetics.mixins.json"
-[[mixins]]
-config = "sky_aesthetics-neoforge.mixins.json"

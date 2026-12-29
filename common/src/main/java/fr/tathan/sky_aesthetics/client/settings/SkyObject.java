@@ -48,15 +48,17 @@ public record SkyObject(Identifier texture, boolean blend, float size, Vector3f 
     /**
      * Set the position of the object in the sky
      * @param poseStack
-     * @param dayAngle
+     * @param sunAngle
+     * @param moonAngle
      */
-    public void setObjectPosition(PoseStack poseStack, float dayAngle) {
+    public void setObjectPosition(PoseStack poseStack, float sunAngle, float moonAngle) {
 
+        //TODO to change in the next version of the mod because it's a breaking change
         poseStack.rotate(Axis.YP.rotationDegrees(this.rotation().y));
-        if(Objects.equals(this.rotationType(), "DAY")) {
-            poseStack.rotate(Axis.XP.rotation(dayAngle));
-        } else if(Objects.equals(this.rotationType(), "NIGHT")) {
-            poseStack.rotate(Axis.XP.rotation(dayAngle + (float) Math.PI));
+        if(this.rotationType().equals("SUN") || Objects.equals(this.rotationType(), "DAY")) {
+            poseStack.rotate(Axis.XP.rotation(sunAngle));
+        } else if(this.rotationType().equals("MOON") ||Objects.equals(this.rotationType(), "NIGHT")) {
+            poseStack.rotate(Axis.XP.rotation(moonAngle));
         } else {
             poseStack.rotate(Axis.XP.rotationDegrees(this.rotation().x));
         }
@@ -80,15 +82,17 @@ public record SkyObject(Identifier texture, boolean blend, float size, Vector3f 
         return SkyRenderer.buildCelestialQuad(this.texture.getPath(), textureAtlas.getSprite(this.texture));
     }
 
-    public void renderObject(RenderPass renderPass, List<GpuBuffer> scratchBuffers, float alpha, PoseStack poseStack, TextureAtlas celestial, float sunAngle) {
+    /**
+     * Renders the object using a quad previously built by {@link #buildSkyObject(TextureAtlas)}.
+     * The caller owns the buffer.
+     */
+    public void renderObject(RenderPass renderPass, GpuBuffer objectBuffer, float alpha, PoseStack poseStack, TextureAtlas celestial, float sunAngle, float moonAngle) {
         poseStack.pushPose();
 
         this.setObjectRotation(poseStack);
-        this.setObjectPosition(poseStack, sunAngle);
+        this.setObjectPosition(poseStack, sunAngle, moonAngle);
 
         RenderSystem.AutoStorageIndexBuffer quadIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-
-        GpuBuffer objectBuffer = this.buildSkyObject(celestial);
 
         Matrix4fStack matrix4fStack = RenderSystem.getModelViewStack();
         matrix4fStack.pushMatrix();
@@ -101,18 +105,16 @@ public record SkyObject(Identifier texture, boolean blend, float size, Vector3f 
         GpuBuffer gpuBuffer = quadIndices.getBuffer(6);
 
         renderPass.pushDebugGroup(() -> "Sky sun");
-        renderPass.setPipeline(RenderSystem.getCompiledPipeline(this.blend ? RenderPipelineRegistry.CELESTIAL_BLEND : RenderPipelineRegistry.CELESTIAL_NO_BLEND));
+        renderPass.setPipeline(RenderSystem.getCompiledPipeline(this.blend ? RenderPipelineRegistry.CELESTIAL_BLEND : RenderPipelineRegistry.CELESTIAL_NO_BLEND, renderPass.activeSubpass()));
         RenderSystem.bindDefaultUniforms(renderPass);
         renderPass.setUniform("DynamicTransforms", gpuBufferSlice);
-        renderPass.setUniform("Sampler0", celestial.getTextureView(), celestial.getSampler());
+        renderPass.setUniform("Sampler0", celestial.getTexture().textureView(), celestial.getTexture().sampler());
         renderPass.setVertexBuffer(0, objectBuffer.slice());
         renderPass.setIndexBuffer(gpuBuffer, quadIndices.type());
         renderPass.drawIndexed(6, 1,0, 0, 0);
         renderPass.popDebugGroup();
 
         matrix4fStack.popMatrix();
-
-        scratchBuffers.add(objectBuffer);
 
         poseStack.popPose();
 

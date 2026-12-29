@@ -28,8 +28,7 @@ public class EditorTab implements Tab {
         return list;
     }
 
-    @Override
-    public Component getTabTitle() {
+    public Component title() {
         return title;
     }
 

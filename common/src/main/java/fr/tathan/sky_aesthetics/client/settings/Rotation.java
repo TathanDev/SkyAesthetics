@@ -19,6 +19,7 @@ public record Rotation(Axis axis, String rotationType) {
         return new Rotation(Axis.XP, "NIGHT");
     }
 
+    /** @param dayAngle the sun angle in radians */
     public void rotatePoseStack(Matrix4f modelMatrix, float dayAngle){
         if(Objects.equals(rotationType, "NIGHT")){
             dayAngle = -dayAngle;
@@ -31,7 +32,9 @@ public record Rotation(Axis axis, String rotationType) {
     public enum Axis implements StringRepresentable {
         XP("XP"),
         YP("YP"),
-        ZP("ZP");
+        ZP("ZP"),
+        // The axis of the vanilla sun, so a DAY skybox follows the sun
+        SUN("SUN");
 
 
         public final String name;
@@ -42,11 +45,14 @@ public record Rotation(Axis axis, String rotationType) {
 
         public static final Codec<Axis> CODEC = StringRepresentable.fromEnum(Axis::values);
 
+        /** @param rotation angle in radians (e.g. {@code SkyRenderState.sunAngle}) */
         public Quaternionf toQuaternion(float rotation) {
             return switch (this) {
-                case XP -> com.mojang.math.Axis.XN.rotationDegrees(rotation);
-                case YP -> com.mojang.math.Axis.YN.rotationDegrees(rotation);
-                case ZP -> com.mojang.math.Axis.ZN.rotationDegrees(rotation);
+                case XP -> com.mojang.math.Axis.XN.rotation(rotation);
+                case YP -> com.mojang.math.Axis.YN.rotation(rotation);
+                case ZP -> com.mojang.math.Axis.ZN.rotation(rotation);
+                // The sun is drawn with YP(-90) then XP(sunAngle), so it turns around Z
+                case SUN -> com.mojang.math.Axis.ZP.rotation(rotation);
             };
         }
 

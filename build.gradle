@@ -67,7 +67,7 @@ subprojects {
     dependencies {
         minecraft "net.minecraft:minecraft:$rootProject.minecraft_version"
 
-        implementation "fr.tathan.exoconfig:exoconfig-$project.name-$rootProject.minecraft_version:$rootProject.exoconfig_version"
+        implementation "fr.tathan.exoconfig:exoconfig-$project.name-26.4:$rootProject.exoconfig_version"
     }
 
     if (!isCommon) {

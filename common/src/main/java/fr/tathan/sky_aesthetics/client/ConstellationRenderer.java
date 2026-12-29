@@ -7,12 +7,12 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
-import com.mojang.renderpearl.api.vertex.VertexFormat;
 import fr.tathan.sky_aesthetics.client.data.ConstellationsData;
 import fr.tathan.sky_aesthetics.client.registry.RenderPipelineRegistry;
 import fr.tathan.sky_aesthetics.client.settings.Constellation;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.SkyRenderer;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
@@ -38,17 +38,21 @@ public class ConstellationRenderer {
 
     /** Renders all loaded constellations. Must be called on the render thread. */
     public static void renderAll(RenderPass renderPass, PoseStack poseStack, SkyRenderState state) {
+        renderAll(renderPass, poseStack, state, state.starBrightness);
+    }
+
+    public static void renderAll(RenderPass renderPass, PoseStack poseStack, SkyRenderState state, float brightness) {
         if (dirty) {
             rebuildBuffers();
             dirty = false;
         }
-        if (BUFFERS.isEmpty() || state.starBrightness <= 0.0F) return;
+        if (BUFFERS.isEmpty() || brightness <= 0.0F) return;
 
         poseStack.pushPose();
         poseStack.rotate(Axis.XP.rotation(state.starAngle));
 
         for (Constellation c : ConstellationsData.CONSTELLATIONS.values()) {
-            renderOne(renderPass, c, poseStack, state.starBrightness);
+            renderOne(renderPass, c, poseStack, brightness);
         }
 
         poseStack.popPose();
@@ -150,10 +154,10 @@ public class ConstellationRenderer {
 
         renderPass.pushDebugGroup(() -> "Constellation " + c.id());
         if (entry.textured()) {
-            renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.CELESTIAL_BLEND));
-            renderPass.setUniform("Sampler0", celestialAtlas.getTextureView(), celestialAtlas.getSampler());
+            renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.CELESTIAL_BLEND, renderPass.activeSubpass()));
+            renderPass.setUniform("Sampler0", celestialAtlas.getTexture().textureView(), celestialAtlas.getTexture().sampler());
         } else {
-            renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.STARS));
+            renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.sky(new RenderPipelines.SkyParameters(SkyRenderer.SkyElement.STARS)), renderPass.activeSubpass()));
         }
         RenderSystem.bindDefaultUniforms(renderPass);
         renderPass.setUniform("DynamicTransforms", dynamicSlice);

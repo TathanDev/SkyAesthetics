@@ -107,13 +107,16 @@ public record StarSettings(
 
 
     public void renderStars(RenderPass renderPass, PoseStack poseStack, SkyRenderState skyRenderState, SkyRenderer skyRenderer, @Nullable BufferHolder customStarBuffer) {
+        renderStars(renderPass, poseStack, skyRenderState, skyRenderer, customStarBuffer, 1.0f);
+    }
 
+    public void renderStars(RenderPass renderPass, PoseStack poseStack, SkyRenderState skyRenderState, SkyRenderer skyRenderer, @Nullable BufferHolder customStarBuffer, float fade) {
         boolean isNightTime = skyRenderState.starBrightness > 0.0F;
 
         if (this.vanilla && isNightTime) {
             poseStack.pushPose();
             poseStack.rotate(Axis.XP.rotation(skyRenderState.starAngle));
-            skyRenderer.renderStars(renderPass, skyRenderState.starBrightness, poseStack);
+            skyRenderer.renderStars(renderPass, skyRenderState.starBrightness * fade, poseStack);
             poseStack.popPose();
             return;
         }
@@ -125,9 +128,9 @@ public record StarSettings(
             poseStack.rotate(Axis.XP.rotation(starsAngle));
 
             if(this.allDaysVisible()) {
-                customStarBuffer.render(renderPass, poseStack, RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS), 1f);
+                customStarBuffer.render(renderPass, poseStack, RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS), fade);
             } else if (isNightTime) {
-                customStarBuffer.render(renderPass, poseStack, RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS), skyRenderState.starBrightness);
+                customStarBuffer.render(renderPass, poseStack, RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS), skyRenderState.starBrightness * fade);
             }
             poseStack.popPose();
 
@@ -148,7 +151,7 @@ public record StarSettings(
             GpuBufferSlice gpuBufferSlice = RenderSystem.getDynamicUniforms().writeTransform(matrix4fStack, veColor, new Vector3f(), new Matrix4f());
 
             renderPass.pushDebugGroup(() -> "Stars");
-            renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.COLORED_STARS));
+            renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.COLORED_STARS, renderPass.activeSubpass()));
             RenderSystem.bindDefaultUniforms(renderPass);
             renderPass.setUniform("DynamicTransforms", gpuBufferSlice);
             renderPass.setVertexBuffer(0, this.gpuBuffer.slice());

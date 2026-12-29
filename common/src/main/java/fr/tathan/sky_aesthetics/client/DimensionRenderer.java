@@ -1,7 +1,6 @@
 package fr.tathan.sky_aesthetics.client;
 
 
-import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
 import com.mojang.math.Axis;
@@ -9,12 +8,12 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
-import com.mojang.renderpearl.api.textures.GpuTextureView;
+import fr.tathan.sky_aesthetics.client.compat.IrisCompat;
 import fr.tathan.sky_aesthetics.client.registry.RenderPipelineRegistry;
 import fr.tathan.sky_aesthetics.client.settings.*;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.SkyRenderer;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
@@ -26,7 +25,9 @@ import java.lang.Math;
 import net.minecraft.world.phys.Vec3;
 import org.joml.*;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The class handling the rendering of a custom sky
@@ -35,6 +36,8 @@ public class DimensionRenderer {
 
     private static final float VANILLA_SUN_SIZE = 30.0f;
     private static final float VANILLA_MOON_SIZE = 20.0f;
+    // Same as SkyRenderer.SKY_VERTICES
+    private static final int SKY_DISC_VERTICES = 10;
 
     public final List<SkyObject> skyObjects;
     public final TextureAtlas celestialsAtlas;
@@ -44,14 +47,10 @@ public class DimensionRenderer {
     public final CustomVanillaObject.Moon customMoon;
     public final SkyColorSettings skyColorSettings;
     public final LightSettings lightSettings;
-    public final SkyBoxSetting skyBoxSetting;
     public final SkyProperties.RenderCondition renderCondition;
     public final StarSettings.BufferHolder gpuBuffer;
     public final FogSettings fogSettings;
-
-    private final GpuBuffer skyboxBuffer;
-    private final int skyboxIndexCount;
-    private final GpuBuffer customFogBuffer;
+    public final SkyboxRenderer skybox;
 
     // Cached custom sun/moon quads (static geometry) so we don't re-upload a GpuBuffer every frame.
     // The moon quad is rebuilt only when the lunar phase changes (its UVs are phase-dependent).
@@ -59,9 +58,15 @@ public class DimensionRenderer {
     private GpuBuffer customMoonBuffer;
     private int customMoonBufferPhase = -1;
 
+    private GpuBuffer[] skyObjectBuffers;
+
     private final List<ActiveShootingStar> activeShootingStars = new ArrayList<>();
     private final RandomSource shootingStarRng = RandomSource.create();
     private long lastGameTime = -1;
+
+    private GpuBuffer shootingStarsBuffer;
+    private int shootingStarsIndexCount;
+    private boolean shootingStarsDirty;
 
     private DimensionRenderer(List<SkyObject> skyObjects,
                               boolean weather,
@@ -71,7 +76,7 @@ public class DimensionRenderer {
                               LightSettings lightSettings,
                               StarSettings starSettings,
                               SkyProperties.RenderCondition renderCondition,
-                              SkyBoxSetting skyBoxSetting,
+                              List<SkyBoxLayer> skyBoxLayers,
                               FogSettings fogSettings) {
         this.skyObjects = skyObjects;
         this.weather = weather;
@@ -83,27 +88,8 @@ public class DimensionRenderer {
         this.starSettings = starSettings;
         this.gpuBuffer = starSettings.buildCustomStars();
         this.renderCondition = renderCondition;
-        this.skyBoxSetting = skyBoxSetting;
         this.fogSettings = fogSettings;
-        if (skyBoxSetting != null) {
-            SkyboxMesh mesh = buildSkyboxMesh(skyBoxSetting, this.celestialsAtlas);
-            this.skyboxBuffer = mesh.buffer();
-            this.skyboxIndexCount = mesh.indexCount();
-        } else {
-            this.skyboxBuffer = null;
-            this.skyboxIndexCount = 0;
-        }
-        this.customFogBuffer = (fogSettings != null && fogSettings.needsCustomBuffer())
-                ? fogSettings.buildFogBuffer() : null;
-    }
-
-    /**
-     * Returns the fog GpuBufferSlice to use for this sky's render pass.
-     * When fog settings are present and override vanilla, returns a slice of the
-     * pre-built custom fog buffer; otherwise returns the vanilla skyFog slice.
-     */
-    public GpuBufferSlice getCustomFogSlice(GpuBufferSlice vanillaFog) {
-        return customFogBuffer != null ? customFogBuffer.slice() : vanillaFog;
+        this.skybox = new SkyboxRenderer(skyBoxLayers, this.celestialsAtlas);
     }
 
     public boolean canRenderSky() {
@@ -113,63 +99,132 @@ public class DimensionRenderer {
         return this.renderCondition.isSkyRendered();
     }
 
-    public void render(SkyRenderState skyRenderState, SkyRenderer skyRenderer) {
+    /**
+     * Upload everything the sky needs, must be called before vanilla opens the render pass because
+     * textures can't be uploaded while a pass is open
+     * @param skyRenderState The extracted sky state
+     * @param outgoing The previous sky when the sky changes with transition_ticks, or null
+     */
+    public void prepare(SkyRenderState skyRenderState, @Nullable DimensionRenderer outgoing) {
+        SkyClock clock = SkyClock.capture(skyRenderState);
+        skybox.prepare(clock);
+        if (outgoing != null) outgoing.skybox.prepare(clock);
+
+        getSkyObjectBuffers();
+        if (this.customMoon != null && this.customMoon.show() && this.customMoon.moonTexture().isPresent()) {
+            getCustomMoonBuffer(skyRenderState.moonPhase);
+        }
+
+        tickShootingStars(skyRenderState.starBrightness);
+        if (shootingStarsDirty) {
+            rebuildShootingStarsBuffer();
+            shootingStarsDirty = false;
+        }
+    }
+
+    /**
+     * Render the sky into the render pass opened by vanilla
+     * @param skyRenderState The extracted sky state
+     * @param skyRenderer The vanilla sky renderer
+     * @param renderPass The pass vanilla would have drawn its own sky into
+     * @param fogColor The fog color vanilla uses for the sky occluder
+     * @param outgoing The previous sky when the sky changes with transition_ticks, or null
+     * @param outgoingAlpha The opacity of the previous sky skybox layers (1 to 0)
+     */
+    public void render(SkyRenderState skyRenderState, SkyRenderer skyRenderer, RenderPass renderPass, Vector4f fogColor, @Nullable DimensionRenderer outgoing, float outgoingAlpha) {
        PoseStack poseStack = new PoseStack();
 
-       tickShootingStars(skyRenderState.starBrightness);
-
-       RenderTarget mainRenderTarget = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-       GpuTextureView colorView = mainRenderTarget.getColorTextureView();
-       GpuTextureView depthView = mainRenderTarget.getDepthTextureView();
-
-       List<GpuBuffer> scratchBuffers = new ArrayList<>();
-
-       try (RenderPass renderPass = RenderSystem.getDevice().createCommandEncoder()
-               .createRenderPass(() -> "Custom sky", colorView, Optional.empty(), depthView, OptionalDouble.empty())) {
+       renderPass.pushDebugGroup(() -> "Custom sky");
+       try {
            RenderSystem.bindDefaultUniforms(renderPass);
 
-           renderSkybox(renderPass, poseStack, skyRenderState.sunAngle);
+           drawSkyboxLayers(renderPass, SkyBoxLayer.Slot.BACKGROUND, outgoing, outgoingAlpha);
 
+           // Sky disc — use custom color if configured
+           Vector3fc skyDiscColor = skyRenderState.skyColor;
            if (skyColorSettings != null && skyColorSettings.color().isPresent()) {
-               skyRenderer.renderSkyDisc(renderPass, skyColorSettings.color().get());
-           } else {
-               skyRenderer.renderSkyDisc(renderPass, skyRenderState.skyColor);
+               skyDiscColor = skyColorSettings.color().get();
            }
+           renderSkyDisc(renderPass, skyRenderer, skyDiscColor, 1.0f - skybox.hideFactor(SkyBoxLayer.HidePart.SKY_DISC));
+
+           drawSkyboxLayers(renderPass, SkyBoxLayer.Slot.SKY, outgoing, outgoingAlpha);
 
            // Sunrise/sunset — use custom sunset color if configured
-           if (skyColorSettings != null && skyColorSettings.sunsetColor().isPresent()) {
-               Vector3i s = skyColorSettings.sunsetColor().get();
-               int alpha = skyColorSettings.sunriseAlphaModifier().orElse(255);
-               Vector4f color = new Vector4f(s.x / 255.0f, s.y / 255.0f, s.z / 255.0f, alpha / 255.0f);
-               skyRenderer.renderSunriseAndSunset(renderPass, poseStack, skyRenderState.sunAngle, color);
-           } else {
-               skyRenderer.renderSunriseAndSunset(renderPass, poseStack, skyRenderState.sunAngle, skyRenderState.sunriseAndSunsetColor);
+           float sunriseKeep = 1.0f - skybox.hideFactor(SkyBoxLayer.HidePart.SUNRISE);
+           if (sunriseKeep > 0.0f) {
+               Vector4f sunriseColor = new Vector4f(skyRenderState.sunriseAndSunsetColor);
+               if (skyColorSettings != null && skyColorSettings.sunsetColor().isPresent()) {
+                   Vector3i s = skyColorSettings.sunsetColor().get();
+                   int alpha = skyColorSettings.sunriseAlphaModifier().orElse(255);
+                   sunriseColor.set(s.x / 255.0f, s.y / 255.0f, s.z / 255.0f, alpha / 255.0f);
+               }
+               sunriseColor.w *= sunriseKeep;
+               skyRenderer.renderSunriseAndSunset(renderPass, poseStack, skyRenderState.sunAngle, sunriseColor);
            }
 
-           this.starSettings.renderStars(renderPass, poseStack, skyRenderState, skyRenderer, this.gpuBuffer);
-
-           ConstellationRenderer.renderAll(renderPass, poseStack, skyRenderState);
-
-           renderShootingStars(renderPass, scratchBuffers, poseStack, skyRenderState);
-
-           this.renderSkyObjects(renderPass, scratchBuffers, poseStack, skyRenderState.sunAngle, skyRenderState.moonAngle, skyRenderState.moonPhase, skyRenderState.rainBrightness, skyRenderer);
-
-           if (skyRenderState.shouldRenderDarkDisc) {
-               skyRenderer.renderDarkDisc(renderPass);
+           float starsKeep = 1.0f - skybox.hideFactor(SkyBoxLayer.HidePart.STARS);
+           if (starsKeep > 0.0f) {
+               this.starSettings.renderStars(renderPass, poseStack, skyRenderState, skyRenderer, this.gpuBuffer, starsKeep);
+               ConstellationRenderer.renderAll(renderPass, poseStack, skyRenderState, skyRenderState.starBrightness * starsKeep);
+               renderShootingStars(renderPass, poseStack, skyRenderState.starBrightness * starsKeep);
            }
+
+           drawSkyboxLayers(renderPass, SkyBoxLayer.Slot.OVER_STARS, outgoing, outgoingAlpha);
+
+           this.renderSkyObjects(renderPass, poseStack, skyRenderState.sunAngle, skyRenderState.moonAngle, skyRenderState.moonPhase, skyRenderState.rainBrightness, skyRenderer,
+                   1.0f - skybox.hideFactor(SkyBoxLayer.HidePart.SUN),
+                   1.0f - skybox.hideFactor(SkyBoxLayer.HidePart.MOON),
+                   1.0f - skybox.hideFactor(SkyBoxLayer.HidePart.SKY_OBJECTS));
+
+           drawSkyboxLayers(renderPass, SkyBoxLayer.Slot.FOREGROUND, outgoing, outgoingAlpha);
+
+           if (skyRenderState.hasSkyOccluder) {
+               skyRenderer.renderSkyOccluder(renderPass, fogColor);
+           }
+       } finally {
+           renderPass.popDebugGroup();
        }
-
-       scratchBuffers.forEach(GpuBuffer::close);
    }
 
-    public void renderSkyObjects(RenderPass renderPass, List<GpuBuffer> scratchBuffers, PoseStack poseStack, float sunAngle, float moonAngle, MoonPhase moonPhase, float rainBrightness, SkyRenderer skyRenderer) {
+    private void drawSkyboxLayers(RenderPass renderPass, SkyBoxLayer.Slot slot, @Nullable DimensionRenderer outgoing, float outgoingAlpha) {
+        Object irisPhase = IrisCompat.clearPhase();
+        skybox.draw(renderPass, slot, 1.0f);
+        if (outgoing != null) outgoing.skybox.draw(renderPass, slot, outgoingAlpha);
+        IrisCompat.restorePhase(irisPhase);
+    }
+
+    private static void renderSkyDisc(RenderPass renderPass, SkyRenderer skyRenderer, Vector3fc color, float keep) {
+        if (keep >= 0.999f) {
+            skyRenderer.renderSkyDisc(renderPass, color);
+            return;
+        }
+        if (keep <= 0.004f) return;
+
+        GpuBufferSlice transform = RenderSystem.getDynamicUniforms()
+                .writeTransform(RenderSystem.getModelViewMatrixCopy(), new Vector4f(color, keep), new Vector3f(), new Matrix4f());
+
+        renderPass.pushDebugGroup(() -> "Faded sky disc");
+        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.SKY_DISC_BLEND, renderPass.activeSubpass()));
+        RenderSystem.bindDefaultUniforms(renderPass);
+        renderPass.setUniform("DynamicTransforms", transform);
+        renderPass.setVertexBuffer(0, skyRenderer.topSkyBuffer.slice());
+        renderPass.draw(SKY_DISC_VERTICES, 1, 0, 0);
+        renderPass.popDebugGroup();
+    }
+
+    public void renderSkyObjects(RenderPass renderPass, PoseStack poseStack, float sunAngle, float moonAngle, MoonPhase moonPhase, float rainBrightness, SkyRenderer skyRenderer) {
+        renderSkyObjects(renderPass, poseStack, sunAngle, moonAngle, moonPhase, rainBrightness, skyRenderer, 1.0f, 1.0f, 1.0f);
+    }
+
+    public void renderSkyObjects(RenderPass renderPass, PoseStack poseStack, float sunAngle, float moonAngle, MoonPhase moonPhase, float rainBrightness, SkyRenderer skyRenderer,
+                                 float sunKeep, float moonKeep, float objectsKeep) {
         poseStack.pushPose();
         poseStack.rotate(Axis.YP.rotationDegrees(-90.0F));
 
-        if (this.customSun == null || this.customSun.show()) {
+        if ((this.customSun == null || this.customSun.show()) && sunKeep > 0.0f) {
             poseStack.pushPose();
             poseStack.rotate(Axis.XP.rotation(sunAngle));
-            float sunBrightness = rainBrightness * (this.customSun != null ? this.customSun.intensity() : 1.0f);
+            float sunBrightness = rainBrightness * sunKeep * (this.customSun != null ? this.customSun.intensity() : 1.0f);
             if (this.customSun != null && this.customSun.sunTexture().isPresent()) {
                 renderCustomSun(renderPass, sunBrightness, poseStack);
             } else {
@@ -182,12 +237,12 @@ public class DimensionRenderer {
             poseStack.popPose();
         }
 
-        if (this.customMoon == null || this.customMoon.show()) {
+        if ((this.customMoon == null || this.customMoon.show()) && moonKeep > 0.0f) {
             poseStack.pushPose();
             poseStack.rotate(Axis.XP.rotation(moonAngle));
-            float moonBrightness = rainBrightness * (this.customMoon != null ? this.customMoon.intensity() : 1.0f);
+            float moonBrightness = rainBrightness * moonKeep * (this.customMoon != null ? this.customMoon.intensity() : 1.0f);
             if (this.customMoon != null && this.customMoon.moonTexture().isPresent()) {
-                renderCustomMoon(renderPass, scratchBuffers, moonPhase, moonBrightness, poseStack);
+                renderCustomMoon(renderPass, moonPhase, moonBrightness, poseStack);
             } else {
                 if (this.customMoon != null && this.customMoon.size() != VANILLA_MOON_SIZE) {
                     float factor = this.customMoon.size() / VANILLA_MOON_SIZE;
@@ -198,107 +253,35 @@ public class DimensionRenderer {
             poseStack.popPose();
         }
 
-        for(SkyObject skyObject : skyObjects) {
-            skyObject.renderObject(renderPass, scratchBuffers, 1, poseStack, this.celestialsAtlas, sunAngle);
+        if (objectsKeep > 0.0f) {
+            Object irisPhase = IrisCompat.clearPhase();
+            GpuBuffer[] objectBuffers = getSkyObjectBuffers();
+            for (int i = 0; i < skyObjects.size(); i++) {
+                skyObjects.get(i).renderObject(renderPass, objectBuffers[i], objectsKeep, poseStack, this.celestialsAtlas, sunAngle, moonAngle);
+            }
+            IrisCompat.restorePhase(irisPhase);
         }
 
         poseStack.popPose();
     }
 
-    // -------------------------------------------------------------------------
-    // Skybox
-    // -------------------------------------------------------------------------
-
-    private void renderSkybox(RenderPass renderPass, PoseStack poseStack, float sunAngle) {
-        if (skyBoxSetting == null || skyboxBuffer == null || skyboxIndexCount == 0) return;
-
-        poseStack.pushPose();
-
-        poseStack.rotate(Axis.XP.rotationDegrees(skyBoxSetting.rotation().x));
-        poseStack.rotate(Axis.YP.rotationDegrees(skyBoxSetting.rotation().y));
-        poseStack.rotate(Axis.ZP.rotationDegrees(skyBoxSetting.rotation().z));
-
-        skyBoxSetting.dynamicRotation().ifPresent(r -> r.rotatePoseStack(poseStack.last().pose(), sunAngle));
-
-        Matrix4fStack matrix4fStack = RenderSystem.getModelViewStack();
-        matrix4fStack.pushMatrix();
-        matrix4fStack.mul(poseStack.last().pose());
-
-        RenderSystem.AutoStorageIndexBuffer quadIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-        GpuBuffer indexBuffer = quadIndices.getBuffer(skyboxIndexCount);
-
-        GpuBufferSlice dynamicSlice = RenderSystem.getDynamicUniforms()
-                .writeTransform(matrix4fStack, new Vector4f(1f, 1f, 1f, 1f), new Vector3f(), new Matrix4f());
-
-        renderPass.pushDebugGroup(() -> "Skybox");
-        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.CELESTIAL_NO_BLEND));
-        RenderSystem.bindDefaultUniforms(renderPass);
-        renderPass.setUniform("DynamicTransforms", dynamicSlice);
-        renderPass.setUniform("Sampler0", this.celestialsAtlas.getTextureView(), this.celestialsAtlas.getSampler());
-        renderPass.setVertexBuffer(0, skyboxBuffer.slice());
-        renderPass.setIndexBuffer(indexBuffer, quadIndices.type());
-        renderPass.drawIndexed(skyboxIndexCount, 1, 0, 0, 0);
-        renderPass.popDebugGroup();
-
-        matrix4fStack.popMatrix();
-        poseStack.popPose();
-    }
-
-    private record SkyboxMesh(GpuBuffer buffer, int indexCount) {}
-
-    private static SkyboxMesh buildSkyboxMesh(SkyBoxSetting setting, TextureAtlas atlas) {
-        int g = Math.max(4, setting.gradation());
-        int totalCells = g * (g * 2);
-        int totalVertices = totalCells * 4;
-        float PI = (float) Math.PI;
-
-        TextureAtlasSprite sprite = atlas.getSprite(setting.texture());
-
-        try (ByteBufferBuilder bbb = ByteBufferBuilder.exactlySized(
-                DefaultVertexFormat.POSITION_TEX.getVertexSize() * totalVertices)) {
-            BufferBuilder bb = new BufferBuilder(bbb, PrimitiveTopology.QUADS, DefaultVertexFormat.POSITION_TEX);
-
-            for (int i = 0; i < g; i++) {
-                float alpha1 = i * PI / g;
-                float alpha2 = (i + 1) * PI / g;
-
-                for (int j = 0; j < g * 2; j++) {
-                    float beta1 = j * 2 * PI / (g * 2);
-                    float beta2 = (j + 1) * 2 * PI / (g * 2);
-
-                    float x1 = 100f * (float)(Math.sin(alpha1) * Math.cos(beta1));
-                    float y1 = 100f * (float)(Math.sin(alpha1) * Math.sin(beta1));
-                    float z1 = 100f * (float) Math.cos(alpha1);
-
-                    float x2 = 100f * (float)(Math.sin(alpha1) * Math.cos(beta2));
-                    float y2 = 100f * (float)(Math.sin(alpha1) * Math.sin(beta2));
-
-                    float x3 = 100f * (float)(Math.sin(alpha2) * Math.cos(beta1));
-                    float y3 = 100f * (float)(Math.sin(alpha2) * Math.sin(beta1));
-                    float z3 = 100f * (float) Math.cos(alpha2);
-
-                    float x4 = 100f * (float)(Math.sin(alpha2) * Math.cos(beta2));
-                    float y4 = 100f * (float)(Math.sin(alpha2) * Math.sin(beta2));
-
-                    float u1 = sprite.getU(beta1 / (2 * PI));
-                    float u2 = sprite.getU(beta2 / (2 * PI));
-                    float v1 = sprite.getV(alpha1 / PI);
-                    float v2 = sprite.getV(alpha2 / PI);
-
-                    bb.addVertex(x1, y1, z1).setUv(u1, v1);
-                    bb.addVertex(x2, y2, z1).setUv(u2, v1);
-                    bb.addVertex(x4, y4, z3).setUv(u2, v2);
-                    bb.addVertex(x3, y3, z3).setUv(u1, v2);
-                }
-            }
-
-            try (MeshData mesh = bb.buildOrThrow()) {
-                int indexCount = mesh.drawState().indexCount();
-                GpuBuffer gpuBuffer = RenderSystem.getDevice().createBuffer(
-                        () -> "Skybox sphere", 40, mesh.vertexBuffer());
-                return new SkyboxMesh(gpuBuffer, indexCount);
+    private GpuBuffer[] getSkyObjectBuffers() {
+        if (skyObjectBuffers == null || skyObjectBuffers.length != skyObjects.size()) {
+            closeSkyObjectBuffers();
+            skyObjectBuffers = new GpuBuffer[skyObjects.size()];
+            for (int i = 0; i < skyObjectBuffers.length; i++) {
+                skyObjectBuffers[i] = skyObjects.get(i).buildSkyObject(this.celestialsAtlas);
             }
         }
+        return skyObjectBuffers;
+    }
+
+    private void closeSkyObjectBuffers() {
+        if (skyObjectBuffers == null) return;
+        for (GpuBuffer buffer : skyObjectBuffers) {
+            buffer.close();
+        }
+        skyObjectBuffers = null;
     }
 
     // -------------------------------------------------------------------------
@@ -324,10 +307,10 @@ public class DimensionRenderer {
                 .writeTransform(matrix4fStack, new Vector4f(1f, 1f, 1f, rainBrightness), new Vector3f(), new Matrix4f());
 
         renderPass.pushDebugGroup(() -> "Custom sun");
-        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.CELESTIAL));
+        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.sky(new RenderPipelines.SkyParameters(SkyRenderer.SkyElement.CELESTIAL)), renderPass.activeSubpass()));
         RenderSystem.bindDefaultUniforms(renderPass);
         renderPass.setUniform("DynamicTransforms", dynamicSlice);
-        renderPass.setUniform("Sampler0", this.celestialsAtlas.getTextureView(), this.celestialsAtlas.getSampler());
+        renderPass.setUniform("Sampler0", this.celestialsAtlas.getTexture().textureView(), this.celestialsAtlas.getTexture().sampler());
         renderPass.setVertexBuffer(0, customSunBuffer.slice());
         renderPass.setIndexBuffer(indexBuffer, quadIndices.type());
         renderPass.drawIndexed(6, 1, 0, 0, 0);
@@ -340,8 +323,8 @@ public class DimensionRenderer {
     // Custom moon
     // -------------------------------------------------------------------------
 
-    private void renderCustomMoon(RenderPass renderPass, List<GpuBuffer> scratchBuffers, MoonPhase moonPhase, float rainBrightness, PoseStack poseStack) {
-        GpuBuffer moonBuffer = getCustomMoonBuffer(scratchBuffers, moonPhase);
+    private void renderCustomMoon(RenderPass renderPass, MoonPhase moonPhase, float rainBrightness, PoseStack poseStack) {
+        GpuBuffer moonBuffer = getCustomMoonBuffer(moonPhase);
 
         RenderSystem.AutoStorageIndexBuffer quadIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
         GpuBuffer indexBuffer = quadIndices.getBuffer(6);
@@ -356,10 +339,10 @@ public class DimensionRenderer {
                 .writeTransform(matrix4fStack, new Vector4f(1f, 1f, 1f, rainBrightness), new Vector3f(), new Matrix4f());
 
         renderPass.pushDebugGroup(() -> "Custom moon");
-        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.CELESTIAL));
+        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.sky(new RenderPipelines.SkyParameters(SkyRenderer.SkyElement.CELESTIAL)), renderPass.activeSubpass()));
         RenderSystem.bindDefaultUniforms(renderPass);
         renderPass.setUniform("DynamicTransforms", dynamicSlice);
-        renderPass.setUniform("Sampler0", this.celestialsAtlas.getTextureView(), this.celestialsAtlas.getSampler());
+        renderPass.setUniform("Sampler0", this.celestialsAtlas.getTexture().textureView(), this.celestialsAtlas.getTexture().sampler());
         renderPass.setVertexBuffer(0, moonBuffer.slice());
         renderPass.setIndexBuffer(indexBuffer, quadIndices.type());
         renderPass.drawIndexed(6, 1, 0, 0, 0);
@@ -373,7 +356,7 @@ public class DimensionRenderer {
      * texture is used and the quad is built once; with phases on, the quad carries the current phase's
      * atlas cell UVs and is rebuilt only when the phase changes.
      */
-    private GpuBuffer getCustomMoonBuffer(List<GpuBuffer> scratchBuffers, MoonPhase moonPhase) {
+    private GpuBuffer getCustomMoonBuffer(MoonPhase moonPhase) {
         if (!this.customMoon.showPhases()) {
             if (customMoonBuffer == null) {
                 Identifier texture = this.customMoon.moonTexture().get();
@@ -384,7 +367,7 @@ public class DimensionRenderer {
         }
         int ordinal = moonPhase.ordinal();
         if (customMoonBuffer == null || customMoonBufferPhase != ordinal) {
-            if (customMoonBuffer != null) scratchBuffers.add(customMoonBuffer);
+            if (customMoonBuffer != null) customMoonBuffer.close();
             customMoonBuffer = buildPhasedMoonQuad(moonPhase);
             customMoonBufferPhase = ordinal;
         }
@@ -426,6 +409,7 @@ public class DimensionRenderer {
 
         StarSettings.ShootingStars config = starSettings.shootingStars().get();
 
+        boolean hadStars = !activeShootingStars.isEmpty();
         activeShootingStars.forEach(star -> {
             star.remainingTicks--;
             star.position.add(new Vector3f(star.direction).mul(config.speed() * 0.5f)).normalize(100.0f);
@@ -434,6 +418,10 @@ public class DimensionRenderer {
 
         if (starBrightness > 0 && shootingStarRng.nextInt(100) < config.percentage()) {
             spawnShootingStar(config);
+        }
+
+        if (hadStars || !activeShootingStars.isEmpty()) {
+            shootingStarsDirty = true;
         }
     }
 
@@ -470,73 +458,75 @@ public class DimensionRenderer {
         activeShootingStars.add(new ActiveShootingStar(pos, dir, lifetime, config));
     }
 
-    private void renderShootingStars(RenderPass renderPass, List<GpuBuffer> scratchBuffers, PoseStack poseStack, SkyRenderState state) {
-        if (activeShootingStars.isEmpty()) return;
-        for (ActiveShootingStar star : activeShootingStars) {
-            renderOneShootingStar(renderPass, scratchBuffers, star, poseStack, state);
-        }
-    }
-
-    private void renderOneShootingStar(RenderPass renderPass, List<GpuBuffer> scratchBuffers, ActiveShootingStar star, PoseStack poseStack, SkyRenderState state) {
-        float alpha = (star.remainingTicks / (float) star.maxTicks) * state.starBrightness;
-        if (alpha <= 0) return;
-
-        Vec3 c = star.config.color();
-        int cr = (int)(c.x * 255);
-        int cg = (int)(c.y * 255);
-        int cb = (int)(c.z * 255);
-
-        Vector3f pos = star.position;
-        Vector3f dir = star.direction;
-        Vector3f norm = new Vector3f(pos).normalize();
-        Vector3f right = new Vector3f(dir).cross(norm).normalize();
-
-        float halfLen = star.config.scale() * 2.0f;
-        float halfWid = star.config.scale() * 0.25f;
-
-        Vector3f v0 = new Vector3f(pos).add(new Vector3f(dir).mul(halfLen)).add(new Vector3f(right).mul(halfWid));
-        Vector3f v1 = new Vector3f(pos).add(new Vector3f(dir).mul(halfLen)).sub(new Vector3f(right).mul(halfWid));
-        Vector3f v2 = new Vector3f(pos).sub(new Vector3f(dir).mul(halfLen * 0.5f)).sub(new Vector3f(right).mul(halfWid));
-        Vector3f v3 = new Vector3f(pos).sub(new Vector3f(dir).mul(halfLen * 0.5f)).add(new Vector3f(right).mul(halfWid));
-
-        GpuBuffer shootingStarBuffer;
-        int indexCount;
-        try (ByteBufferBuilder byteBufferBuilder = ByteBufferBuilder.exactlySized(
-                DefaultVertexFormat.POSITION_COLOR.getVertexSize() * 4)) {
-            BufferBuilder bufferBuilder = new BufferBuilder(byteBufferBuilder, PrimitiveTopology.QUADS, DefaultVertexFormat.POSITION_COLOR);
-            bufferBuilder.addVertex(v1.x, v1.y, v1.z).setColor(cr, cg, cb, 255);
-            bufferBuilder.addVertex(v0.x, v0.y, v0.z).setColor(cr, cg, cb, 255);
-            bufferBuilder.addVertex(v3.x, v3.y, v3.z).setColor(cr, cg, cb, 255);
-            bufferBuilder.addVertex(v2.x, v2.y, v2.z).setColor(cr, cg, cb, 255);
-            try (MeshData meshData = bufferBuilder.buildOrThrow()) {
-                indexCount = meshData.drawState().indexCount();
-                shootingStarBuffer = RenderSystem.getDevice().createBuffer(
-                        () -> "Shooting star", 40, meshData.vertexBuffer());
-            }
-        }
+    private void renderShootingStars(RenderPass renderPass, PoseStack poseStack, float starBrightness) {
+        if (shootingStarsBuffer == null || starBrightness <= 0) return;
 
         Matrix4fStack matrix4fStack = RenderSystem.getModelViewStack();
         matrix4fStack.pushMatrix();
         matrix4fStack.mul(poseStack.last().pose());
 
         RenderSystem.AutoStorageIndexBuffer quadIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-        GpuBuffer indexBuffer = quadIndices.getBuffer(indexCount);
+        GpuBuffer indexBuffer = quadIndices.getBuffer(shootingStarsIndexCount);
 
-        // Color is in vertex attributes; DynamicTransforms alpha carries the fade
-        GpuBufferSlice dynamicSlice = RenderSystem.getDynamicUniforms()
-                .writeTransform(matrix4fStack, new Vector4f(1f, 1f, 1f, alpha), new Vector3f(), new Matrix4f());
+        GpuBufferSlice dynamicSlice = RenderSystem.getDynamicUniforms().writeTransform(matrix4fStack, new Vector4f(1f, 1f, 1f, starBrightness), new Vector3f(), new Matrix4f());
 
-        renderPass.pushDebugGroup(() -> "Shooting star");
-        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.COLORED_STARS));
+        renderPass.pushDebugGroup(() -> "Shooting stars");
+        renderPass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelineRegistry.COLORED_STARS, renderPass.activeSubpass()));
         RenderSystem.bindDefaultUniforms(renderPass);
         renderPass.setUniform("DynamicTransforms", dynamicSlice);
-        renderPass.setVertexBuffer(0, shootingStarBuffer.slice());
+        renderPass.setVertexBuffer(0, shootingStarsBuffer.slice());
         renderPass.setIndexBuffer(indexBuffer, quadIndices.type());
-        renderPass.drawIndexed(indexCount, 1, 0, 0, 0);
+        renderPass.drawIndexed(shootingStarsIndexCount, 1, 0, 0, 0);
         renderPass.popDebugGroup();
 
         matrix4fStack.popMatrix();
-        scratchBuffers.add(shootingStarBuffer);
+    }
+
+    /** Rebuilds the shared quad buffer from the current shooting stars (null when there are none). */
+    private void rebuildShootingStarsBuffer() {
+        if (shootingStarsBuffer != null) {
+            shootingStarsBuffer.close();
+            shootingStarsBuffer = null;
+        }
+        shootingStarsIndexCount = 0;
+        if (activeShootingStars.isEmpty()) return;
+
+        try (ByteBufferBuilder byteBufferBuilder = ByteBufferBuilder.exactlySized(
+                DefaultVertexFormat.POSITION_COLOR.getVertexSize() * 4 * activeShootingStars.size())) {
+            BufferBuilder bufferBuilder = new BufferBuilder(byteBufferBuilder, PrimitiveTopology.QUADS, DefaultVertexFormat.POSITION_COLOR);
+
+            for (ActiveShootingStar star : activeShootingStars) {
+                Vec3 c = star.config.color();
+                int cr = (int)(c.x * 255);
+                int cg = (int)(c.y * 255);
+                int cb = (int)(c.z * 255);
+                int ca = (int)(255 * star.remainingTicks / (float) star.maxTicks);
+
+                Vector3f pos = star.position;
+                Vector3f dir = star.direction;
+                Vector3f norm = new Vector3f(pos).normalize();
+                Vector3f right = new Vector3f(dir).cross(norm).normalize();
+
+                float halfLen = star.config.scale() * 2.0f;
+                float halfWid = star.config.scale() * 0.25f;
+
+                Vector3f v0 = new Vector3f(pos).add(new Vector3f(dir).mul(halfLen)).add(new Vector3f(right).mul(halfWid));
+                Vector3f v1 = new Vector3f(pos).add(new Vector3f(dir).mul(halfLen)).sub(new Vector3f(right).mul(halfWid));
+                Vector3f v2 = new Vector3f(pos).sub(new Vector3f(dir).mul(halfLen * 0.5f)).sub(new Vector3f(right).mul(halfWid));
+                Vector3f v3 = new Vector3f(pos).sub(new Vector3f(dir).mul(halfLen * 0.5f)).add(new Vector3f(right).mul(halfWid));
+
+                bufferBuilder.addVertex(v1.x, v1.y, v1.z).setColor(cr, cg, cb, ca);
+                bufferBuilder.addVertex(v0.x, v0.y, v0.z).setColor(cr, cg, cb, ca);
+                bufferBuilder.addVertex(v3.x, v3.y, v3.z).setColor(cr, cg, cb, ca);
+                bufferBuilder.addVertex(v2.x, v2.y, v2.z).setColor(cr, cg, cb, ca);
+            }
+
+            try (MeshData meshData = bufferBuilder.buildOrThrow()) {
+                shootingStarsIndexCount = meshData.drawState().indexCount();
+                shootingStarsBuffer = RenderSystem.getDevice().createBuffer(
+                        () -> "Shooting stars", 40, meshData.vertexBuffer());
+            }
+        }
     }
 
     /** Close GPU resources held by this renderer (called when resource packs reload). */
@@ -544,24 +534,20 @@ public class DimensionRenderer {
         if (this.gpuBuffer != null) {
             this.gpuBuffer.gpuBuffer().close();
         }
-        if (this.skyboxBuffer != null) {
-            this.skyboxBuffer.close();
-        }
-        if (this.customFogBuffer != null) {
-            this.customFogBuffer.close();
-        }
+        this.skybox.close();
         if (this.customSunBuffer != null) {
             this.customSunBuffer.close();
         }
         if (this.customMoonBuffer != null) {
             this.customMoonBuffer.close();
         }
+        closeSkyObjectBuffers();
+        if (this.shootingStarsBuffer != null) {
+            this.shootingStarsBuffer.close();
+            this.shootingStarsBuffer = null;
+        }
         activeShootingStars.clear();
     }
-
-    // -------------------------------------------------------------------------
-    // Helpers
-    // -------------------------------------------------------------------------
 
     // -------------------------------------------------------------------------
     // Inner types
@@ -597,7 +583,7 @@ public class DimensionRenderer {
         public LightSettings lightSettings = null;
         public StarSettings star = StarSettings.createDefaultStars();
         public SkyProperties.RenderCondition renderCondition = null;
-        public SkyBoxSetting skyBoxSetting = null;
+        public List<SkyBoxLayer> skyBoxLayers = new ArrayList<>();
         public FogSettings fogSettings = null;
 
         public Builder() {}
@@ -643,7 +629,12 @@ public class DimensionRenderer {
         }
 
         public Builder setSkyBoxSetting(SkyBoxSetting skyBoxSetting) {
-            this.skyBoxSetting = skyBoxSetting;
+            this.skyBoxLayers.add(SkyBoxLayer.fromLegacy(skyBoxSetting));
+            return this;
+        }
+
+        public Builder addSkyBoxLayer(SkyBoxLayer layer) {
+            this.skyBoxLayers.add(layer);
             return this;
         }
 
@@ -662,7 +653,7 @@ public class DimensionRenderer {
                     lightSettings,
                     star,
                     renderCondition,
-                    skyBoxSetting,
+                    List.copyOf(skyBoxLayers),
                     fogSettings
             );
         }

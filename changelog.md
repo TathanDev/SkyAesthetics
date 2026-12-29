@@ -1,4 +1,4 @@
-# Sky Aesthetics 2.1.4 for MC 26.3 changelog
+# Sky Aesthetics 2.2.0 for MC 26.4.1 changelog
 
 ## Changes
-- Update to MC 26.3
+- Update to MC 26.4.1
